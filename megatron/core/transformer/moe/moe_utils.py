@@ -866,7 +866,7 @@ def apply_router_token_dropping(
 
 
 def expert_max_violation_batchwise(
-    routing_map: torch.Tensor,
+    tokens_per_expert: torch.Tensor,
     num_experts: int,
     total_num_tokens: int,
     topk: int,
@@ -876,7 +876,7 @@ def expert_max_violation_batchwise(
     A perfect balance yields 0. Positive values indicate overloaded experts.
 
     Args:
-        routing_map: Boolean tensor [num_tokens, num_experts] of expert assignments.
+        tokens_per_expert: Float tensor [num_experts] with token counts per expert.
         num_experts: Number of routable (FFN) experts.
         total_num_tokens: Total number of tokens in the micro-batch.
         topk: Number of experts selected per token.
@@ -884,7 +884,6 @@ def expert_max_violation_batchwise(
     Returns:
         Scalar tensor with the maximum violation ratio across all experts.
     """
-    tokens_per_expert = routing_map.sum(dim=0).float()
     effective_total_tokens = total_num_tokens * topk
     ideal_tokens_per_expert = effective_total_tokens / num_experts
     violation_ratios = (tokens_per_expert - ideal_tokens_per_expert) / ideal_tokens_per_expert

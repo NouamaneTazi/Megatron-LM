@@ -1964,6 +1964,7 @@ def training_log(
         if args.moe_z_loss_coeff is not None:
             track_names.append("z_loss")
         track_names.append("expert_max_violation")
+        track_names.append("global_expert_max_violation")
 
         if args.is_hybrid_model:
             layers = args.hybrid_override_pattern.count('E')
