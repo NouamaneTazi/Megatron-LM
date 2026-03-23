@@ -60,6 +60,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         weight_decay: float = 0.01,
         use_decoupled_weight_decay: bool = True,
         split_qkv: bool = False,
+        split_mla: bool = False,
         is_qkv_fn: Callable[[torch.Tensor], bool] | None = None,
         qkv_split_shapes: tuple[int, int, int] | None = None,
         fp32_matmul_prec: str = "medium",
@@ -101,6 +102,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         self.pg_collection = pg_collection
         self.mode = mode
         self.split_qkv = split_qkv
+        self.split_mla = split_mla
         self.is_qkv_fn = is_qkv_fn
         self.qkv_split_shapes = qkv_split_shapes
 
@@ -166,8 +168,84 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 for g in qkv_grads
             ]
             grad = torch.cat(qkv_grads, dim=1).view(grad_shape)
+        elif self.split_mla and hasattr(p, 'mla_split_sizes'):
+            grad = self._orthogonalize_mla(p, grad, tp_group, partition_dim)
         else:
             grad = self.scaled_orthogonalize_fn(grad, tp_group, partition_dim)
+        return grad
+
+    def _orthogonalize_mla(
+        self,
+        p: torch.Tensor,
+        grad: torch.Tensor,
+        tp_group: torch.distributed.ProcessGroup,
+        partition_dim: int | None,
+    ) -> torch.Tensor:
+        """Orthogonalize MLA fused projection gradients by splitting into sub-matrices.
+
+        For per-head layers (q_up, kv_up, absorbed k_up/v_up), the gradient is reshaped
+        into [num_heads, head_dim, in_features] and each head's components are
+        orthogonalized independently.
+
+        For kv_down_proj (not per-head), the gradient is simply split along dim=0 into
+        its component sub-matrices.
+
+        Args:
+            p: Parameter tensor with mla_num_heads and mla_split_sizes attributes.
+            grad: The momentum tensor to orthogonalize.
+            tp_group: Tensor parallel process group.
+            partition_dim: Dimension partitioned across TP ranks.
+
+        Returns:
+            The orthogonalized gradient tensor.
+        """
+        grad_shape = grad.shape
+        num_heads = p.mla_num_heads
+        split_sizes = p.mla_split_sizes
+        head_dim = sum(split_sizes)
+
+        log_single_rank(
+            logger,
+            logging.DEBUG,
+            f'MLA split grad shape {grad_shape}, num_heads={num_heads}, '
+            f'split_sizes={split_sizes}',
+        )
+
+        if num_heads > 0:
+            # Per-head: reshape [H*head_dim, in] -> [H, head_dim, in]
+            grad = grad.view(num_heads, head_dim, grad_shape[-1])
+            if len(split_sizes) > 1:
+                # Split each head into components, orthogonalize each independently
+                components = torch.split(grad, split_sizes, dim=1)
+                orth = [
+                    torch.stack(
+                        [
+                            self.scaled_orthogonalize_fn(comp[h], tp_group, partition_dim)
+                            for h in range(num_heads)
+                        ]
+                    )
+                    for comp in components
+                ]
+                grad = torch.cat(orth, dim=1)
+            else:
+                # Single component per head (absorbed MLA k_up/v_up)
+                grad = torch.stack(
+                    [
+                        self.scaled_orthogonalize_fn(grad[h], tp_group, partition_dim)
+                        for h in range(num_heads)
+                    ]
+                )
+            grad = grad.view(grad_shape)
+        else:
+            # kv_down_proj: not per-head, just split components along rows
+            components = torch.split(grad, split_sizes, dim=0)
+            grad = torch.cat(
+                [
+                    self.scaled_orthogonalize_fn(c, tp_group, partition_dim)
+                    for c in components
+                ]
+            )
+
         return grad
 
 
@@ -261,6 +339,7 @@ def get_megatron_muon_optimizer(
             kv_channels,
             kv_channels,
         ]
+        is_mla = getattr(model_chunk.config, 'multi_latent_attention', False)
         for name, param in model_chunk.named_parameters():
             if not param.requires_grad:
                 continue
@@ -270,9 +349,35 @@ def get_megatron_muon_optimizer(
             if 'experts' in name and 'shared' not in name:
                 param.expert_tp = True
             # add flag for qkv parameter
-            # TODO(deyuf): support MLA
             if 'linear_qkv.weight' in name and len(param.shape) == 2:
                 param.is_qkv = True
+            # add flags for MLA fused projection parameters
+            if is_mla and config.muon_split_mla and len(param.shape) == 2:
+                if 'linear_q_up_proj.weight' in name:
+                    param.mla_num_heads = model_chunk.config.num_attention_heads
+                    param.mla_split_sizes = [
+                        model_chunk.config.qk_head_dim,
+                        model_chunk.config.qk_pos_emb_head_dim,
+                    ]
+                elif 'linear_kv_up_proj.weight' in name:
+                    param.mla_num_heads = model_chunk.config.num_attention_heads
+                    param.mla_split_sizes = [
+                        model_chunk.config.qk_head_dim,
+                        model_chunk.config.v_head_dim,
+                    ]
+                elif 'linear_kv_down_proj.weight' in name:
+                    param.mla_num_heads = 0  # sentinel: not per-head
+                    param.mla_split_sizes = [
+                        model_chunk.config.kv_lora_rank,
+                        model_chunk.config.qk_pos_emb_head_dim,
+                    ]
+                # Absorbed MLA variant
+                elif 'linear_k_up_proj.weight' in name:
+                    param.mla_num_heads = model_chunk.config.num_attention_heads
+                    param.mla_split_sizes = [model_chunk.config.qk_head_dim]
+                elif 'linear_v_up_proj.weight' in name:
+                    param.mla_num_heads = model_chunk.config.num_attention_heads
+                    param.mla_split_sizes = [model_chunk.config.v_head_dim]
             # TODO(deyuf): currently only allow 2D non-embedding weight to avoid breaking
             if (
                 not getattr(param, 'is_embedding_or_output_parameter', False)
@@ -291,6 +396,7 @@ def get_megatron_muon_optimizer(
         "num_ns_steps": config.muon_num_ns_steps,
         "scale_mode": config.muon_scale_mode,
         "split_qkv": config.muon_split_qkv,
+        "split_mla": config.muon_split_mla,
         "is_qkv_fn": lambda p: getattr(p, "is_qkv", False),
         "qkv_split_shapes": qkv_split_shapes,
         "extra_scale_factor": config.muon_extra_scale_factor,

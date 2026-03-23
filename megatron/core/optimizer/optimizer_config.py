@@ -263,6 +263,11 @@ class OptimizerConfig:
     muon_split_qkv: bool = True
     """Whether to split QKV parameters for Muon optimizer."""
 
+    muon_split_mla: bool = True
+    """Whether to split MLA projection parameters for Muon optimizer.
+    When True, fused MLA up/down-projection weights are split into per-head
+    per-component sub-matrices before Newton-Schulz orthogonalization."""
+
     muon_use_nesterov: bool = False
     """Whether to use Nesterov-style momentum in the internal SGD."""
 
