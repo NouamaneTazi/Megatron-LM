@@ -351,9 +351,11 @@ class MultiLatentAttention(Attention):
 
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
             # Unflatten back: (mbs*seq, np*hn) -> (mbs, seq, np*hn) -> (seq, mbs, np*hn)
-            core_attn_out = core_attn_out.view(
-                hidden_states.size(1), hidden_states.size(0), -1
-            ).transpose(0, 1).contiguous()
+            # core_attn_out = core_attn_out.view(
+            #     hidden_states.size(1), hidden_states.size(0), -1
+            # ).transpose(0, 1).contiguous()
+            # No need for transpose if we have bshd in language_model_embedding.py:120
+            core_attn_out = core_attn_out.view(hidden_states.size(0), hidden_states.size(1), -1).contiguous()
 
         if self.recompute_up_proj:
             assert self.qkv_up_checkpoint is not None
@@ -648,9 +650,14 @@ class MLASelfAttention(MultiLatentAttention):
 
             # Flatten [t, mbs, h] → [mbs*t, h] with transpose so sample 0's
             # tokens come first, matching cu_seqlens offset ordering.
-            q_compressed = q_compressed.transpose(0, 1).contiguous().view(-1, q_compressed.shape[-1])
-            kv_compressed = kv_compressed.transpose(0, 1).contiguous().view(-1, kv_compressed.shape[-1])
-            k_pos_emb = k_pos_emb.transpose(0, 1).contiguous().view(-1, k_pos_emb.shape[-1])
+            # q_compressed = q_compressed.transpose(0, 1).contiguous().view(-1, q_compressed.shape[-1])
+            # kv_compressed = kv_compressed.transpose(0, 1).contiguous().view(-1, kv_compressed.shape[-1])
+            # k_pos_emb = k_pos_emb.transpose(0, 1).contiguous().view(-1, k_pos_emb.shape[-1])
+            # No need for transpose if we have bshd in language_model_embedding.py:120
+            seq, mbs, _ = q_compressed.size()
+            q_compressed = q_compressed.view(seq*mbs, -1)
+            kv_compressed = kv_compressed.view(seq*mbs, -1)
+            k_pos_emb = k_pos_emb.view(seq*mbs, -1)
 
         # =========================================
         # Apply norm

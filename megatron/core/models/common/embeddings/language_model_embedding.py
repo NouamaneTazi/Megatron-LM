@@ -115,7 +115,8 @@ class LanguageModelEmbedding(MegatronModule):
         else:
             embeddings = word_embeddings
 
-        if not self.reduce_scatter_embeddings:
+        # keep bshd because we use packing with mbs>1 so we will convert to thd
+        if not self.reduce_scatter_embeddings and False:
             # Data format change to avoid explicit tranposes : [b s h] --> [s b h].
             embeddings = embeddings.transpose(0, 1).contiguous()
 
