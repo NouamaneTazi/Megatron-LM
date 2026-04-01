@@ -62,6 +62,9 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         split_qkv: bool = False,
         is_qkv_fn: Callable[[torch.Tensor], bool] | None = None,
         qkv_split_shapes: tuple[int, int, int] | None = None,
+        # MLA KV up-proj splitting: split fused W_UK + W_UV before orthogonalizing
+        is_kv_up_proj_fn: Callable[[torch.Tensor], bool] | None = None,
+        kv_up_proj_split_shapes: tuple[int, int] | None = None,
         fp32_matmul_prec: str = "medium",
         coefficient_type: str = "quintic",
         num_ns_steps: int = 5,
@@ -103,6 +106,9 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         self.split_qkv = split_qkv
         self.is_qkv_fn = is_qkv_fn
         self.qkv_split_shapes = qkv_split_shapes
+        self.is_kv_up_proj_fn = is_kv_up_proj_fn
+        self.kv_up_proj_split_shapes = kv_up_proj_split_shapes
+        self._checked_kv_up_proj_attrs = False
 
         weight_decay_method = "decoupled" if use_decoupled_weight_decay else "l2"
         super().__init__(
@@ -128,6 +134,19 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         Returns:
             The orthogonalized gradient tensor.
         """
+        # One-time check: verify at least one param has is_kv_up_proj=True
+        if self.split_qkv and self.is_kv_up_proj_fn is not None and not self._checked_kv_up_proj_attrs:
+            has_attr = any(
+                getattr(p, 'is_kv_up_proj', False)
+                for group in self.param_groups
+                for p in group['params']
+            )
+            assert has_attr, (
+                "split_qkv is enabled but no param has is_kv_up_proj=True. "
+                "Attrs likely lost during FP32 master copy creation."
+            )
+            self._checked_kv_up_proj_attrs = True
+
         # TODO(deyuf): switch to group
         if self.pg_collection:
             tp_group = (
@@ -142,30 +161,58 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             # emerging-optimizers use None instead of -1 to indicate no tensor parallel
             partition_dim = None
 
-        if self.split_qkv and self.is_qkv_fn(p):  # type: ignore[misc]
-            # split grouped attention parameters (e.g., QKV, GQA, etc.)
+        # # Old QKV split for standard attention (commented out for MLA)
+        # if self.split_qkv and self.is_qkv_fn(p):  # type: ignore[misc]
+        #     # split grouped attention parameters (e.g., QKV, GQA, etc.)
+        #     grad_shape = grad.shape
+        #     log_single_rank(
+        #         logger,
+        #         logging.DEBUG,
+        #         f'qkv split grad shape {grad_shape}, split shapes {self.qkv_split_shapes}',
+        #     )
+        #     num_query_groups = grad_shape[0] // sum(self.qkv_split_shapes)
+        #     qkv_grads = torch.split(
+        #         grad.view(num_query_groups, sum(self.qkv_split_shapes), -1),
+        #         self.qkv_split_shapes,
+        #         dim=1,
+        #     )
+        #     qkv_grads = [g.reshape(-1, grad_shape[-1]) for g in qkv_grads]
+        #
+        #     # Apply Newton-Schulz and scales to each component, concat back
+        #     qkv_grads = [
+        #         self.scaled_orthogonalize_fn(g, tp_group, partition_dim).view(
+        #             num_query_groups, -1, grad_shape[-1]
+        #         )
+        #         for g in qkv_grads
+        #     ]
+        #     grad = torch.cat(qkv_grads, dim=1).view(grad_shape)
+
+        # MLA: split fused KV up-proj (W_UK + W_UV) before orthogonalizing
+        if self.split_qkv and self.is_kv_up_proj_fn is not None and self.is_kv_up_proj_fn(p):
             grad_shape = grad.shape
+            kv_split = self.kv_up_proj_split_shapes  # (qk_head_dim, v_head_dim)
+            num_query_groups = grad_shape[0] // sum(kv_split)
             log_single_rank(
                 logger,
                 logging.DEBUG,
-                f'qkv split grad shape {grad_shape}, split shapes {self.qkv_split_shapes}',
+                f'MLA kv_up_proj split grad shape {grad_shape}, split shapes {kv_split}, '
+                f'num_query_groups {num_query_groups}',
             )
-            num_query_groups = grad_shape[0] // sum(self.qkv_split_shapes)
-            qkv_grads = torch.split(
-                grad.view(num_query_groups, sum(self.qkv_split_shapes), -1),
-                self.qkv_split_shapes,
+            kv_grads = torch.split(
+                grad.view(num_query_groups, sum(kv_split), -1),
+                list(kv_split),
                 dim=1,
             )
-            qkv_grads = [g.reshape(-1, grad_shape[-1]) for g in qkv_grads]
+            kv_grads = [g.reshape(-1, grad_shape[-1]) for g in kv_grads]
 
-            # Apply Newton-Schulz and scales to each component, concat back
-            qkv_grads = [
+            # Apply Newton-Schulz to K and V separately, concat back
+            kv_grads = [
                 self.scaled_orthogonalize_fn(g, tp_group, partition_dim).view(
                     num_query_groups, -1, grad_shape[-1]
                 )
-                for g in qkv_grads
+                for g in kv_grads
             ]
-            grad = torch.cat(qkv_grads, dim=1).view(grad_shape)
+            grad = torch.cat(kv_grads, dim=1).view(grad_shape)
         else:
             grad = self.scaled_orthogonalize_fn(grad, tp_group, partition_dim)
         return grad
@@ -261,6 +308,11 @@ def get_megatron_muon_optimizer(
             kv_channels,
             kv_channels,
         ]
+        # MLA: KV up-proj output dim is num_heads * (qk_head_dim + v_head_dim)
+        # Split per head into K (qk_head_dim) and V (v_head_dim) components
+        qk_head_dim = getattr(model_chunk.config, 'qk_head_dim', kv_channels)
+        v_head_dim = getattr(model_chunk.config, 'v_head_dim', kv_channels)
+        kv_up_proj_split_shapes = (qk_head_dim, v_head_dim)
         for name, param in model_chunk.named_parameters():
             if not param.requires_grad:
                 continue
@@ -293,6 +345,8 @@ def get_megatron_muon_optimizer(
         "split_qkv": config.muon_split_qkv,
         "is_qkv_fn": lambda p: getattr(p, "is_qkv", False),
         "qkv_split_shapes": qkv_split_shapes,
+        "is_kv_up_proj_fn": lambda p: getattr(p, "is_kv_up_proj", False),
+        "kv_up_proj_split_shapes": kv_up_proj_split_shapes,
         "extra_scale_factor": config.muon_extra_scale_factor,
         "pg_collection": pg_collection,
         "mode": config.muon_tp_mode,
@@ -371,7 +425,7 @@ def get_megatron_muon_optimizer(
         log_single_rank(logger, logging.INFO, 'Using LayerWiseDistributedOptimizer for Muon')
         if reset_config_bf16:
             config.bf16 = True
-        return LayerWiseDistributedOptimizer(
+        lw_opt = LayerWiseDistributedOptimizer(
             optimizers,
             config,
             pg_collection,
@@ -379,4 +433,17 @@ def get_megatron_muon_optimizer(
             model_chunks=model_chunks,
             async_allgather=config.overlap_param_gather,
         )
+        # Assert at least one param has is_kv_up_proj=True when split_qkv is enabled
+        if config.muon_split_qkv:
+            has_kv_up_proj = any(
+                getattr(p, 'is_kv_up_proj', False)
+                for opt in lw_opt.chained_optimizers
+                for group in opt.param_groups
+                for p in group['params']
+            )
+            assert has_kv_up_proj, (
+                "muon_split_qkv is enabled but no param has is_kv_up_proj=True. "
+                "Ensure the model uses MLA with linear_kv_up_proj."
+            )
+        return lw_opt
     return ChainedOptimizer(optimizers)

@@ -509,6 +509,8 @@ class MLASelfAttention(MultiLatentAttention):
             tp_comm_buffer_name='kv_up_proj',
             tp_group=pg_collection.tp,
         )
+        # Flag for Muon optimizer MLA KV splitting
+        self.linear_kv_up_proj.weight.is_kv_up_proj = True
 
         if self.config.q_lora_rank is not None:
             self.q_layernorm = submodules.q_layernorm(
@@ -1213,6 +1215,8 @@ class FusedMLASelfAttention(MLASelfAttention):
             tp_comm_buffer_name='kv_up_proj',
             tp_group=pg_collection.tp,
         )
+        # Flag for Muon optimizer MLA KV splitting
+        self.linear_kv_up_proj.weight.is_kv_up_proj = True
 
         self.q_layernorm = submodules.q_layernorm(
             hidden_size=self.config.q_lora_rank,
