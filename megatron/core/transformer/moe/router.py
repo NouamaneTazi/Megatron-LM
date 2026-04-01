@@ -599,7 +599,8 @@ class TopKRouter(Router):
             routing_map (torch.Tensor): The mapping of token to experts assignment,
                 with shape [num_tokens, num_experts].
         """
-        seq_length, bsz = logits.shape[:2]
+        # seq_length, bsz = logits.shape[:2]
+        bsz, seq_length = logits.shape[:2]
         logits = logits.view(-1, self.config.num_moe_experts)
 
         # Flatten padding_mask to [num_tokens] if provided
