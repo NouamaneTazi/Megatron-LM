@@ -350,11 +350,12 @@ class MultiLatentAttention(Attention):
             core_attn_out = core_attn_out.view(core_attn_out.size(0), core_attn_out.size(1), -1)
 
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            # reshape to same output shape as unpacked case
-            # (t, np, hn) -> (t, b=1, h=np*hn)
-            # t is the pack size = sum (sq_i)
-            # note that batch is a dummy dimension in the packed case
-            core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
+            # Unflatten back: (mbs*seq, np*hn) -> (mbs, seq, np*hn) -> (seq, mbs, np*hn)
+            # core_attn_out = core_attn_out.view(
+            #     hidden_states.size(1), hidden_states.size(0), -1
+            # ).transpose(0, 1).contiguous()
+            # No need for transpose if we have bshd in language_model_embedding.py:120
+            core_attn_out = core_attn_out.view(hidden_states.size(0), hidden_states.size(1), -1).contiguous()
 
         if self.recompute_up_proj:
             assert self.qkv_up_checkpoint is not None
@@ -508,6 +509,8 @@ class MLASelfAttention(MultiLatentAttention):
             tp_comm_buffer_name='kv_up_proj',
             tp_group=pg_collection.tp,
         )
+        # Flag for Muon optimizer MLA KV splitting
+        self.linear_kv_up_proj.weight.is_kv_up_proj = True
 
         if self.config.q_lora_rank is not None:
             self.q_layernorm = submodules.q_layernorm(
@@ -639,13 +642,24 @@ class MLASelfAttention(MultiLatentAttention):
                 # k_pos_emb: [s, b, qk_pos_emb_head_dim]
                 k_pos_emb = gather_from_sequence_parallel_region(k_pos_emb, group=self.tp_group)
 
-        if packed_seq_params is not None:
+        if packed_seq_params is not None: #TODO: i have (t, mbs, h, d)
             # If sequence packing, TE expect [t, h, d] shaped qkv input.
             # In Megatron-Core, the qkv shape is [t, 1, h, d].
             # So we need to reshape qkv from [t, 1, h, d] to [t, h, d].
-            q_compressed = q_compressed.squeeze(1)
-            kv_compressed = kv_compressed.squeeze(1)
-            k_pos_emb = k_pos_emb.squeeze(1)
+            # q_compressed = q_compressed.squeeze(1)
+            # kv_compressed = kv_compressed.squeeze(1)
+            # k_pos_emb = k_pos_emb.squeeze(1)
+
+            # Flatten [t, mbs, h] → [mbs*t, h] with transpose so sample 0's
+            # tokens come first, matching cu_seqlens offset ordering.
+            # q_compressed = q_compressed.transpose(0, 1).contiguous().view(-1, q_compressed.shape[-1])
+            # kv_compressed = kv_compressed.transpose(0, 1).contiguous().view(-1, kv_compressed.shape[-1])
+            # k_pos_emb = k_pos_emb.transpose(0, 1).contiguous().view(-1, k_pos_emb.shape[-1])
+            # No need for transpose if we have bshd in language_model_embedding.py:120
+            seq, mbs, _ = q_compressed.size()
+            q_compressed = q_compressed.view(seq*mbs, -1)
+            kv_compressed = kv_compressed.view(seq*mbs, -1)
+            k_pos_emb = k_pos_emb.view(seq*mbs, -1)
 
         # =========================================
         # Apply norm
@@ -1201,6 +1215,8 @@ class FusedMLASelfAttention(MLASelfAttention):
             tp_comm_buffer_name='kv_up_proj',
             tp_group=pg_collection.tp,
         )
+        # Flag for Muon optimizer MLA KV splitting
+        self.linear_kv_up_proj.weight.is_kv_up_proj = True
 
         self.q_layernorm = submodules.q_layernorm(
             hidden_size=self.config.q_lora_rank,

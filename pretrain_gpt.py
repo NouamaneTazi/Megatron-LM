@@ -30,7 +30,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.models.gpt import GPTModel
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
-from megatron.core.utils import get_attr_wrapped_model, get_thd_batch_on_this_cp_rank, get_batch_on_this_hybrid_cp_rank, StragglerDetector
+from megatron.core.utils import get_attr_wrapped_model, get_thd_batch_on_this_cp_rank, get_batch_on_this_hybrid_cp_rank, StragglerDetector, unwrap_model
 from megatron.training import (
     get_args,
     get_timers,
@@ -115,7 +115,8 @@ def get_batch(data_iterator, vp_stage: Optional[int] = None):
     args = get_args()
     config = core_transformer_config_from_args(args)
     # TODO: this is pretty hacky, find a better way
-    is_packed_sequence = get_args().sft  # SFT always uses packed sequence
+    # is_packed_sequence = get_args().sft  # SFT always uses packed sequence
+    is_packed_sequence = True # enable packed sequence for cross-doc masking
     if not is_first_or_last_pipeline_stage(vp_stage) and not is_packed_sequence and (
     (not mtp_on_this_rank(config, ignore_virtual=False, vp_stage=vp_stage))):
         return None, None, None, None, None, None
@@ -226,6 +227,18 @@ def loss_func(
             fatal=False,
         )
 
+    # Pre-final-layernorm activation norm (if captured by hook).
+    if model is not None and args.log_pre_final_ln_norm:
+        unwrapped = unwrap_model(model)
+        decoder = getattr(unwrapped, "decoder", None)
+        final_ln = getattr(decoder, "final_layernorm", None) if decoder is not None else None
+        pre_ln_norm = getattr(final_ln, "_last_pre_ln_norm", None) if final_ln is not None else None
+        if pre_ln_norm is not None:
+            pre_ln_norm = pre_ln_norm.clone().detach()
+            report["pre_final_ln_norm"] = torch.stack(
+                (pre_ln_norm, torch.tensor(1.0, device=pre_ln_norm.device))
+            )
+
     return loss, num_tokens, report
 
 
@@ -247,6 +260,18 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
         tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params = get_batch(data_iterator, vp_stage)
     timers('batch-generator').stop()
+
+    # Cache first batch and reuse it every iteration for debugging
+    # global _cached_batch
+    # if tokens is not None:
+    #     if not hasattr(forward_step, '_cached'):
+    #         forward_step._cached = True
+    #         _cached_batch = (tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params)
+    #     else:
+    #         tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params = _cached_batch
+
+    if torch.distributed.get_rank() == 0 and tokens is not None:
+        print(f"[DEBUG] input_ids shape={tokens.shape}, first 20 tokens={tokens[0, :20].tolist()}", flush=True)
 
     with stimer:
         if args.use_legacy_models:
@@ -357,7 +382,8 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     config = core_gpt_dataset_config_from_args(args)
 
 
-    is_packed_sequence = False
+    is_packed_sequence = True
+    print_rank_0(f"[WARNING] hardcoding is_packed_sequence={is_packed_sequence}")
     if args.sft:
         dataset_type = SFTDataset
         is_packed_sequence = True  # SFT always uses packed sequence
@@ -409,13 +435,47 @@ if __name__ == "__main__":
     # Optionally enable inprocess restart on pretrain
     pretrain, store = inprocess_restart.maybe_wrap_for_inprocess_restart(pretrain)
 
-    pretrain(
-        train_valid_test_datasets_provider,
-        partial(model_provider, gpt_builder),
-        ModelType.encoder_or_decoder,
-        forward_step,
-        args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},
-        extra_args_provider=add_modelopt_args if has_nvidia_modelopt else None,
-        store=store,
-        get_embedding_ranks=get_embedding_ranks,
-    )
+    import os
+    if os.environ.get("DEBUG", "0") == "1":
+        if os.environ.get("RANK", "0") == "0" or True:
+            import debugpy
+            port = 5678 + int(os.environ.get("RANK", "0"))
+            debugpy.listen(("0.0.0.0", port))
+            print(f"Waiting for debugpy client to attach on port {port}...", flush=True)
+            debugpy.wait_for_client()
+
+    # Set CPU affinity to the NUMA node closest to each GPU for optimal performance.
+    _rank = os.environ.get('RANK', '0')
+    try:
+        from megatron.core.pipeline_parallel.utils import set_ideal_affinity_for_current_gpu
+        torch.cuda.set_device(int(os.environ.get('LOCAL_RANK', 0)))
+        affinity_before = os.sched_getaffinity(0)
+        set_ideal_affinity_for_current_gpu()
+        affinity_after = os.sched_getaffinity(0)
+        cores = sorted(affinity_after)
+        print(f"[Rank {_rank}] CPU affinity: {len(affinity_before)} cores -> {len(affinity_after)} cores (range {cores[0]}-{cores[-1]})")
+    except Exception as e:
+        print(f"[Rank {_rank}] Could not set CPU affinity: {e}")
+
+    try:
+        pretrain(
+            train_valid_test_datasets_provider,
+            partial(model_provider, gpt_builder),
+            ModelType.encoder_or_decoder,
+            forward_step,
+            args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},
+            extra_args_provider=add_modelopt_args if has_nvidia_modelopt else None,
+            store=store,
+            get_embedding_ranks=get_embedding_ranks,
+        )
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        if os.environ.get("DEBUG", "0") == "1":
+            import debugpy
+            debugpy.breakpoint()
+            # Keep process alive so other ranks don't get killed by NCCL timeout
+            print("Rank {rank} holding process alive for debugging. Ctrl+C or kill to exit.", flush=True)
+            import signal
+            signal.pause()
