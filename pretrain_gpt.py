@@ -262,13 +262,13 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
     timers('batch-generator').stop()
 
     # Cache first batch and reuse it every iteration for debugging
-    global _cached_batch
-    if tokens is not None:
-        if not hasattr(forward_step, '_cached'):
-            forward_step._cached = True
-            _cached_batch = (tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params)
-        else:
-            tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params = _cached_batch
+    # global _cached_batch
+    # if tokens is not None:
+    #     if not hasattr(forward_step, '_cached'):
+    #         forward_step._cached = True
+    #         _cached_batch = (tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params)
+    #     else:
+    #         tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params = _cached_batch
 
     if torch.distributed.get_rank() == 0 and tokens is not None:
         print(f"[DEBUG] input_ids shape={tokens.shape}, first 20 tokens={tokens[0, :20].tolist()}", flush=True)
@@ -435,13 +435,47 @@ if __name__ == "__main__":
     # Optionally enable inprocess restart on pretrain
     pretrain, store = inprocess_restart.maybe_wrap_for_inprocess_restart(pretrain)
 
-    pretrain(
-        train_valid_test_datasets_provider,
-        partial(model_provider, gpt_builder),
-        ModelType.encoder_or_decoder,
-        forward_step,
-        args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},
-        extra_args_provider=add_modelopt_args if has_nvidia_modelopt else None,
-        store=store,
-        get_embedding_ranks=get_embedding_ranks,
-    )
+    import os
+    if os.environ.get("DEBUG", "0") == "1":
+        if os.environ.get("RANK", "0") == "0" or True:
+            import debugpy
+            port = 5678 + int(os.environ.get("RANK", "0"))
+            debugpy.listen(("0.0.0.0", port))
+            print(f"Waiting for debugpy client to attach on port {port}...", flush=True)
+            debugpy.wait_for_client()
+
+    # Set CPU affinity to the NUMA node closest to each GPU for optimal performance.
+    _rank = os.environ.get('RANK', '0')
+    try:
+        from megatron.core.pipeline_parallel.utils import set_ideal_affinity_for_current_gpu
+        torch.cuda.set_device(int(os.environ.get('LOCAL_RANK', 0)))
+        affinity_before = os.sched_getaffinity(0)
+        set_ideal_affinity_for_current_gpu()
+        affinity_after = os.sched_getaffinity(0)
+        cores = sorted(affinity_after)
+        print(f"[Rank {_rank}] CPU affinity: {len(affinity_before)} cores -> {len(affinity_after)} cores (range {cores[0]}-{cores[-1]})")
+    except Exception as e:
+        print(f"[Rank {_rank}] Could not set CPU affinity: {e}")
+
+    try:
+        pretrain(
+            train_valid_test_datasets_provider,
+            partial(model_provider, gpt_builder),
+            ModelType.encoder_or_decoder,
+            forward_step,
+            args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},
+            extra_args_provider=add_modelopt_args if has_nvidia_modelopt else None,
+            store=store,
+            get_embedding_ranks=get_embedding_ranks,
+        )
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        if os.environ.get("DEBUG", "0") == "1":
+            import debugpy
+            debugpy.breakpoint()
+            # Keep process alive so other ranks don't get killed by NCCL timeout
+            print("Rank {rank} holding process alive for debugging. Ctrl+C or kill to exit.", flush=True)
+            import signal
+            signal.pause()
